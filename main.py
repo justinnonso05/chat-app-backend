@@ -1,39 +1,55 @@
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
-from fastapi.exceptions import RequestValidationError
-from app.api.v1.auth.router import router as auth_router
-from app.database import engine, Base
-from app.utils.response import error_response, success_response
-
-# Automatically creates tables mapped in SQLAlchemy
-Base.metadata.create_all(bind=engine)
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from app.connection_manager import manager
+import json
 
 app = FastAPI(
-    title="Chat App Backend",
-    description="FastAPI Backend focused on handling Auth, Chats, and File Transfers."
+    title="PWA Local File Share & Chat Signaling Server",
+    description="Layer 1: The Matchmaker switchboard for WebRTC.",
+    version="2.0"
 )
 
-# Exception handler to ensure validation errors follow the standard format
-@app.exception_handler(RequestValidationError)
-async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    return JSONResponse(
-        status_code=422,
-        content=error_response(message="Validation error", details=exc.errors()),
-    )
-
-# Exception handler to ensure general errors follow standard format
-@app.exception_handler(Exception)
-async def global_exception_handler(request: Request, exc: Exception):
-    return JSONResponse(
-        status_code=500,
-        content=error_response(message="Internal server error", details=str(exc)),
-    )
-    
-app.include_router(auth_router, prefix="/api/v1")
+# Crucial to allow browsers on the local network to hit this server
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"], 
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 @app.get("/")
 def read_root():
-    return success_response(message="Backend engine is running", data={"status": "ok"})
+    return {"status": "ok", "message": "Signaling server routing online."}
+
+@app.get("/room/{room_id}")
+def get_room_status(room_id: str):
+    connections = len(manager.active_connections.get(room_id, []))
+    return {
+        "room_id": room_id,
+        "connections": connections,
+        "is_full": connections >= 3
+    }
+
+@app.websocket("/ws/{room_id}")
+async def websocket_endpoint(websocket: WebSocket, room_id: str):
+    # Attempt to join the room
+    is_connected = await manager.connect(websocket, room_id)
+    if not is_connected:
+        return # Rejected natively because room is full
+
+    try:
+        while True:
+            # Receive WebRTC tokens (SDP offers, ICE candidates) from frontend
+            data = await websocket.receive_text()
+            # Immediately route payload to the other peers in the same room ID
+            await manager.broadcast(data, room_id, sender=websocket)
+            
+    except WebSocketDisconnect:
+        manager.disconnect(websocket, room_id)
+        # Notify remaining peers that someone dropped
+        leave_msg = json.dumps({"type": "peer_left"})
+        await manager.broadcast(leave_msg, room_id)
 
 if __name__ == "__main__":
     import uvicorn
